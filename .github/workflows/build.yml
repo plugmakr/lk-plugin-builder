@@ -22,6 +22,21 @@ on:
         required: true
         default: win
         type: string
+      kind:
+        description: "Optional plug-in kind: 'effect' (default) or 'instrument' (MIDI-in synth/sampler). Empty/omitted keeps existing effect behaviour."
+        required: false
+        default: ""
+        type: string
+      engine:
+        description: "Optional instrument engine when kind=instrument: 'synth' (default) or 'sampler'"
+        required: false
+        default: ""
+        type: string
+      sample_wav_b64:
+        description: "Optional base64 PCM WAV (<= 20000 base64 chars, ~15 KB WAV) for kind=instrument engine=sampler; decoded to work/in/sample.wav and embedded with --root 60"
+        required: false
+        default: ""
+        type: string
 
 run-name: lkc-${{ inputs.build_id }}-${{ inputs.target }}
 
@@ -73,12 +88,21 @@ jobs:
       - name: Decode project spec
         env:
           SPEC_B64: ${{ inputs.spec_b64 }}
+          SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
         run: |
           set -euo pipefail
           mkdir -p work/in work/out
           node -e "const fs=require('fs'); const b=process.env.SPEC_B64.replace(/\s+/g,''); fs.writeFileSync('work/in/project.json', Buffer.from(b,'base64'));"
           node -e "const s=JSON.parse(require('fs').readFileSync('work/in/project.json','utf8')); console.log('spec ok: plugin=' + s.plugin.name + ' schema=' + s.schemaVersion)"
           cat work/in/project.json
+          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then
+            SAMPLE_CLEAN="${SAMPLE_WAV_B64//[[:space:]]/}"
+            if [ "${#SAMPLE_CLEAN}" -gt 20000 ]; then
+              echo "::error::sample_wav_b64 exceeds 20000 base64 chars"; exit 1
+            fi
+            node -e "const fs=require('fs'); fs.writeFileSync('work/in/sample.wav', Buffer.from(process.env.SAMPLE_WAV_B64.replace(/\s+/g,''),'base64'));"
+            ls -l work/in/sample.wav
+          fi
 
       - name: Restore VST3 SDK cache
         id: sdk-cache
@@ -90,11 +114,19 @@ jobs:
       # SDK is cloned by the exporter on a cache miss: steinbergmedia/vst3sdk at tag
       # v3.8.1_build_84, shallow, submodules base + pluginterfaces + public.sdk + cmake only (no vstgui).
       - name: Export Windows VST3
+        env:
+          KIND: ${{ inputs.kind }}
+          ENGINE: ${{ inputs.engine }}
+          SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
         run: |
           set -euo pipefail
+          EXTRA=()
+          if [ -n "${KIND:-}" ]; then EXTRA+=(--kind "$KIND"); fi
+          if [ -n "${ENGINE:-}" ]; then EXTRA+=(--engine "$ENGINE"); fi
+          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
           node tools/export-plugin.mjs work/in/project.json work/out \
             --target win --build-dir work/build --sdk .sdk/vst3sdk \
-            | tee work/export.stdout.json
+            "${EXTRA[@]}" | tee work/export.stdout.json
 
       - name: Save VST3 SDK cache
         if: always() && steps.sdk-cache.outputs.cache-hit != 'true'
@@ -180,12 +212,21 @@ jobs:
       - name: Decode project spec
         env:
           SPEC_B64: ${{ inputs.spec_b64 }}
+          SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
         run: |
           set -euo pipefail
           mkdir -p work/in work/out
           node -e "const fs=require('fs'); const b=process.env.SPEC_B64.replace(/\s+/g,''); fs.writeFileSync('work/in/project.json', Buffer.from(b,'base64'));"
           node -e "const s=JSON.parse(require('fs').readFileSync('work/in/project.json','utf8')); console.log('spec ok: plugin=' + s.plugin.name + ' schema=' + s.schemaVersion)"
           cat work/in/project.json
+          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then
+            SAMPLE_CLEAN="${SAMPLE_WAV_B64//[[:space:]]/}"
+            if [ "${#SAMPLE_CLEAN}" -gt 20000 ]; then
+              echo "::error::sample_wav_b64 exceeds 20000 base64 chars"; exit 1
+            fi
+            node -e "const fs=require('fs'); fs.writeFileSync('work/in/sample.wav', Buffer.from(process.env.SAMPLE_WAV_B64.replace(/\s+/g,''),'base64'));"
+            ls -l work/in/sample.wav
+          fi
 
       - name: Restore VST3 SDK cache
         id: sdk-cache
@@ -199,13 +240,21 @@ jobs:
       #   steinbergmedia/vst3sdk @ v3.8.1_build_84 (shallow; submodules base, pluginterfaces, public.sdk, cmake; no vstgui)
       #   apple/AudioUnitSDK -> <sdk>/external.apple.audiounitsdk (needed by the SDK's AUv2 wrapper cmake)
       - name: Export macOS VST3 + AUv2
+        env:
+          KIND: ${{ inputs.kind }}
+          ENGINE: ${{ inputs.engine }}
+          SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
         run: |
           set -euo pipefail
           # The SDK's AUv2 post-build step copies the .component into ~/Library/Audio/Plug-Ins/Components.
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          EXTRA=()
+          if [ -n "${KIND:-}" ]; then EXTRA+=(--kind "$KIND"); fi
+          if [ -n "${ENGINE:-}" ]; then EXTRA+=(--engine "$ENGINE"); fi
+          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
           node tools/export-plugin.mjs work/in/project.json work/out \
             --target mac --build-dir work/build --sdk .sdk/vst3sdk \
-            | tee work/export.stdout.json
+            "${EXTRA[@]}" | tee work/export.stdout.json
 
       - name: Save VST3 SDK cache
         if: always() && steps.sdk-cache.outputs.cache-hit != 'true'

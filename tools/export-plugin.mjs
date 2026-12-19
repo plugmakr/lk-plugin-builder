@@ -50,6 +50,8 @@ import { fileURLToPath } from 'node:url';
 import {
   MODULES,
   MODULE_CODES,
+  UUID_PATTERN,
+  VERSION_PATTERN,
   paramNames,
   validateProject,
 } from './creatorSpec.mjs';
@@ -184,8 +186,225 @@ function humanizeParam(paramName, unit) {
 }
 
 // ---------------------------------------------------------------------------
+// instrument engines: fixed parameter tables (paramIndex == C++ enum order)
+// ---------------------------------------------------------------------------
+
+// Canonical order matches lk::creator::SynthParam (creator_synth.h).
+const SYNTH_PARAMS = [
+  { name: 'Wave', title: 'OSC1 WAVE', units: '', min: 0, max: 4, def: 2, steps: 4 },
+  { name: 'Osc2Wave', title: 'OSC2 WAVE', units: '', min: 0, max: 4, def: 3, steps: 4 },
+  { name: 'Osc2Mix', title: 'OSC MIX', units: '', min: 0, max: 1, def: 0, steps: 0 },
+  { name: 'Osc2Semi', title: 'OSC2 DETUNE', units: 'st', min: -24, max: 24, def: 0, steps: 48 },
+  { name: 'AmpAttack', title: 'AMP ATTACK', units: 's', min: 0, max: 10, def: 0.005, steps: 0 },
+  { name: 'AmpDecay', title: 'AMP DECAY', units: 's', min: 0, max: 10, def: 0.15, steps: 0 },
+  { name: 'AmpSustain', title: 'AMP SUSTAIN', units: '', min: 0, max: 1, def: 0.7, steps: 0 },
+  { name: 'AmpRelease', title: 'AMP RELEASE', units: 's', min: 0, max: 10, def: 0.2, steps: 0 },
+  { name: 'FilterType', title: 'FILTER TYPE', units: '', min: 0, max: 2, def: 0, steps: 2 },
+  { name: 'FilterCutoff', title: 'FILTER CUTOFF', units: 'Hz', min: 20, max: 20000, def: 1200, steps: 0 },
+  { name: 'FilterResonance', title: 'FILTER RESONANCE', units: '', min: 0, max: 1, def: 0.2, steps: 0 },
+  { name: 'FilterEnvAmount', title: 'FILTER ENV AMOUNT', units: 'oct', min: -8, max: 8, def: 2.5, steps: 0 },
+  { name: 'FilterAttack', title: 'FILTER ATTACK', units: 's', min: 0, max: 10, def: 0.005, steps: 0 },
+  { name: 'FilterDecay', title: 'FILTER DECAY', units: 's', min: 0, max: 10, def: 0.3, steps: 0 },
+  { name: 'FilterSustain', title: 'FILTER SUSTAIN', units: '', min: 0, max: 1, def: 0.3, steps: 0 },
+  { name: 'FilterRelease', title: 'FILTER RELEASE', units: 's', min: 0, max: 10, def: 0.25, steps: 0 },
+  { name: 'LfoRate', title: 'LFO RATE', units: 'Hz', min: 0, max: 40, def: 5, steps: 0 },
+  { name: 'LfoDepth', title: 'LFO DEPTH', units: '', min: 0, max: 1, def: 0, steps: 0 },
+  { name: 'LfoWave', title: 'LFO WAVE', units: '', min: 0, max: 3, def: 0, steps: 3 },
+  { name: 'LfoTarget', title: 'LFO TARGET', units: '', min: 0, max: 3, def: 0, steps: 3 },
+  { name: 'LfoAmount', title: 'LFO AMOUNT', units: '', min: 0, max: 1, def: 0.5, steps: 0 },
+  { name: 'MasterGain', title: 'MASTER GAIN', units: '', min: 0, max: 1, def: 0.5, steps: 0 },
+];
+
+// Subset of lk::creator::SamplerParam; paramIndex is the C++ enum value.
+function samplerParamTable(rootNote) {
+  return [
+    { name: 'RootNote', title: 'ROOT NOTE', units: '', min: 0, max: 127, def: rootNote, steps: 127, paramIndex: 0 },
+    { name: 'PitchSemitones', title: 'PITCH TRANSPOSE', units: 'st', min: -48, max: 48, def: 0, steps: 96, paramIndex: 1 },
+    { name: 'Loop', title: 'LOOP', units: '', min: 0, max: 1, def: 0, isBool: true, paramIndex: 5 },
+    { name: 'AmpAttack', title: 'AMP ATTACK', units: 's', min: 0, max: 10, def: 0.001, steps: 0, paramIndex: 9 },
+    { name: 'AmpDecay', title: 'AMP DECAY', units: 's', min: 0, max: 10, def: 0.1, steps: 0, paramIndex: 10 },
+    { name: 'AmpSustain', title: 'AMP SUSTAIN', units: '', min: 0, max: 1, def: 1, steps: 0, paramIndex: 11 },
+    { name: 'AmpRelease', title: 'AMP RELEASE', units: 's', min: 0, max: 10, def: 0.1, steps: 0, paramIndex: 12 },
+    { name: 'Gain', title: 'GAIN', units: '', min: 0, max: 1, def: 1, steps: 0, paramIndex: 13 },
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// WAV parsing (PCM 16/24/32-bit int or 32-bit float; mono or stereo)
+// ---------------------------------------------------------------------------
+
+function parseWav(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' ||
+      buf.toString('ascii', 8, 12) !== 'WAVE') {
+    fail(`sample is not a RIFF/WAVE file: ${filePath}`);
+  }
+  let fmt = null;
+  let dataOff = -1;
+  let dataLen = 0;
+  let off = 12;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4);
+    const size = buf.readUInt32LE(off + 4);
+    const body = off + 8;
+    if (id === 'fmt ') {
+      if (size < 16 || body + 16 > buf.length) fail(`WAV fmt chunk truncated: ${filePath}`);
+      let format = buf.readUInt16LE(body);
+      const channels = buf.readUInt16LE(body + 2);
+      const sampleRate = buf.readUInt32LE(body + 4);
+      const bits = buf.readUInt16LE(body + 14);
+      if (format === 0xFFFE && size >= 40 && body + 26 <= buf.length) {
+        format = buf.readUInt16LE(body + 24); // WAVE_FORMAT_EXTENSIBLE subformat
+      }
+      fmt = { format, channels, sampleRate, bits };
+    } else if (id === 'data') {
+      dataOff = body;
+      dataLen = Math.min(size, buf.length - body);
+    }
+    off = body + size + (size & 1);
+  }
+  if (!fmt) fail(`WAV has no fmt chunk: ${filePath}`);
+  if (dataOff < 0) fail(`WAV has no data chunk: ${filePath}`);
+  const { format, channels, sampleRate, bits } = fmt;
+  if (channels !== 1 && channels !== 2) {
+    fail(`unsupported WAV channel count ${channels} (only mono/stereo): ${filePath}`);
+  }
+  if (!(sampleRate > 0) || sampleRate > 384000) fail(`unsupported WAV sample rate ${sampleRate}: ${filePath}`);
+  const isFloat = format === 3 && bits === 32;
+  const isPcm = format === 1 && (bits === 16 || bits === 24 || bits === 32);
+  if (!isFloat && !isPcm) {
+    fail(`unsupported WAV format (format=${format}, bits=${bits}); need PCM 16/24/32-bit or float32: ${filePath}`);
+  }
+  const bytesPerSample = bits / 8;
+  const frameBytes = bytesPerSample * channels;
+  const frames = Math.floor(dataLen / frameBytes);
+  if (frames < 1) fail(`WAV contains no sample frames: ${filePath}`);
+  const out = new Float32Array(frames * 2);
+  const dview = new DataView(buf.buffer, buf.byteOffset + dataOff, frames * frameBytes);
+  for (let i = 0; i < frames; i += 1) {
+    const base = i * frameBytes;
+    const vals = [0, 0];
+    for (let c = 0; c < 2; c += 1) {
+      const src = channels === 1 ? 0 : c;
+      const p = base + src * bytesPerSample;
+      let v;
+      if (isFloat) {
+        v = dview.getFloat32(p, true);
+      } else if (bits === 16) {
+        v = dview.getInt16(p, true) / 32768;
+      } else if (bits === 24) {
+        let x = dview.getUint8(p) | (dview.getUint8(p + 1) << 8) | (dview.getUint8(p + 2) << 16);
+        if (x & 0x800000) x -= 0x1000000;
+        v = x / 8388608;
+      } else {
+        v = dview.getInt32(p, true) / 2147483648;
+      }
+      vals[c] = Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+    }
+    out[2 * i] = vals[0];
+    out[2 * i + 1] = vals[1];
+  }
+  return { frames, sampleRate, channels, bits, format, data: out, file: path.resolve(filePath), sha256: sha256File(filePath) };
+}
+
+// ---------------------------------------------------------------------------
 // compile the spec into the native description
 // ---------------------------------------------------------------------------
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+/** Instrument spec: minimal plugin identity + optional params overrides. */
+function compileInstrumentSpec(spec, { engine, rootNote, sample }) {
+  const errors = [];
+  const err = (p, m) => errors.push({ path: p, message: m });
+  if (!isPlainObject(spec)) fail('instrument project spec must be a JSON object');
+  if (spec.schemaVersion !== 1) err('schemaVersion', 'schemaVersion must be 1.');
+  if (spec.catalogVersion !== '0.1.0') err('catalogVersion', 'catalogVersion must be 0.1.0.');
+  const plugin = spec.plugin;
+  if (!isPlainObject(plugin)) {
+    err('plugin', 'plugin must be an object.');
+  } else {
+    if (typeof plugin.identity !== 'string' || !UUID_PATTERN.test(plugin.identity)) {
+      err('plugin.identity', 'plugin.identity must be a UUID.');
+    }
+    if (typeof plugin.name !== 'string' || plugin.name.length < 1 || plugin.name.length > 120) {
+      err('plugin.name', 'plugin.name must be 1-120 characters.');
+    }
+    if (typeof plugin.vendor !== 'string' || plugin.vendor.length < 1 || plugin.vendor.length > 120) {
+      err('plugin.vendor', 'plugin.vendor must be 1-120 characters.');
+    }
+    if (typeof plugin.version !== 'string' || !VERSION_PATTERN.test(plugin.version)) {
+      err('plugin.version', 'plugin.version must be MAJOR.MINOR.PATCH.');
+    }
+    if (plugin.kind !== 'instrument') {
+      err('plugin.kind', 'plugin.kind must be "instrument" for instrument builds.');
+    }
+    if (plugin.channels !== 2) err('plugin.channels', 'plugin.channels must be 2 (stereo).');
+  }
+  if (engine !== 'synth' && engine !== 'sampler') {
+    err('plugin.engine', `engine must be "synth" or "sampler" (got "${String(engine)}").`);
+  }
+  if (engine === 'sampler' && !sample) {
+    err('sample', 'sampler engine requires --sample <file.wav> (or a decoded sample_wav_b64 input).');
+  }
+  if (engine === 'synth' && sample) {
+    err('sample', '--sample is only supported with --engine sampler.');
+  }
+  if (!Number.isInteger(rootNote) || rootNote < 0 || rootNote > 127) {
+    err('root', 'root note must be an integer in 0..127.');
+  }
+  if (errors.length) {
+    const lines = errors.map((e) => `  ${e.path}: ${e.message}`);
+    fail(`instrument project validation failed (${errors.length} error(s)):\n${lines.join('\n')}`);
+  }
+
+  let table;
+  if (engine === 'synth') {
+    table = SYNTH_PARAMS.map((p, i) => ({ ...p, paramIndex: i, isBool: false }));
+    if (table.length !== 22) fail('internal error: synth parameter table must match SynthParam::Count (22)');
+  } else {
+    table = samplerParamTable(rootNote);
+  }
+
+  // Optional default-value overrides: spec.params = { "FilterCutoff": 800, "Loop": true }
+  const overrides = isPlainObject(spec.params) ? spec.params : {};
+  for (const [key, raw] of Object.entries(overrides)) {
+    const p = table.find((x) => x.name === key);
+    if (!p) fail(`unknown instrument parameter "${key}" for engine ${engine}`);
+    let v = raw;
+    if (typeof raw === 'boolean') v = raw ? 1 : 0;
+    if (typeof v !== 'number' || !Number.isFinite(v)) fail(`param ${key} must be a finite number`);
+    v = Math.min(p.max, Math.max(p.min, v));
+    p.def = p.isBool ? (v >= 0.5 ? 1 : 0) : v;
+  }
+
+  const params = table.map((p, i) => ({
+    title: p.title.slice(0, 127),
+    units: p.units || '',
+    tag: i,
+    slot: 0,
+    paramIndex: p.paramIndex,
+    min: p.isBool ? 0 : p.min,
+    max: p.isBool ? 1 : p.max,
+    def: p.isBool ? (p.def ? 1 : 0) : p.def,
+    isBool: !!p.isBool,
+    steps: p.steps || 0,
+    sourceName: p.name,
+  }));
+
+  return {
+    kind: 'instrument',
+    engine,
+    compiled: { plugin: { ...plugin } },
+    plugin: { ...plugin },
+    name: safeFileStem(plugin.name),
+    nodes: [],
+    params,
+    sample: sample || null,
+  };
+}
 
 function compileSpec(spec) {
   const res = validateProject(spec);
@@ -241,8 +460,9 @@ function compileSpec(spec) {
   return { compiled, plugin, name, nodes, params };
 }
 
-function generateConfigHeader({ plugin, name, nodes, params }) {
+function generateConfigHeader({ plugin, name, nodes, params, kind = 'effect', engine = 'synth', sample = null }) {
   const uid = uidFromIdentity(plugin.identity);
+  const isInstrument = kind === 'instrument';
   const L = [];
   L.push('// GENERATED by tools/export-plugin.mjs — do not edit by hand.');
   L.push('// LoopKit Creator project compiled into a VST3 plug-in.');
@@ -257,6 +477,9 @@ function generateConfigHeader({ plugin, name, nodes, params }) {
   L.push(`inline constexpr const char* kPluginUidHex = ${cppStr(uid.hex)};`);
   L.push('');
   L.push(`#define LK_PLUGIN_UID ${uid.macro}`);
+  L.push(`#define LKC_PLUGIN_KIND ${isInstrument ? 1 : 0}`);
+  L.push(`#define LKC_ENGINE ${isInstrument && engine === 'sampler' ? 1 : 0}`);
+  if (isInstrument && sample) L.push('#define LKC_SAMPLE_EMBEDDED 1');
   L.push('');
   L.push('struct ParamSpec {');
   L.push('  const char* title;');
@@ -268,6 +491,7 @@ function generateConfigHeader({ plugin, name, nodes, params }) {
   L.push('  float max;');
   L.push('  float def;');
   L.push('  bool isBool;');
+  L.push('  int steps;');
   L.push('};');
   L.push('');
   L.push('struct NodeSpec {');
@@ -297,10 +521,48 @@ function generateConfigHeader({ plugin, name, nodes, params }) {
   for (const p of params) {
     const units = p.units ? cppStr(p.units) : 'nullptr';
     L.push(
-      `    {${cppStr(p.title)}, ${units}, ${p.tag}, ${p.slot}, ${p.paramIndex}, ${fnum(p.min)}, ${fnum(p.max)}, ${fnum(p.def)}, ${p.isBool ? 'true' : 'false'}},`,
+      `    {${cppStr(p.title)}, ${units}, ${p.tag}, ${p.slot}, ${p.paramIndex}, ${fnum(p.min)}, ${fnum(p.max)}, ${fnum(p.def)}, ${p.isBool ? 'true' : 'false'}, ${p.steps || 0}},`,
     );
   }
-  if (params.length === 0) L.push('    {"", nullptr, 0, 0, 0, 0.0f, 1.0f, 0.0f, false},  // placeholder: no params');
+  if (params.length === 0) L.push('    {"", nullptr, 0, 0, 0, 0.0f, 1.0f, 0.0f, false, 0},  // placeholder: no params');
+  L.push('};');
+  L.push('');
+  L.push('}  // namespace lk::gen');
+  L.push('');
+  return L.join('\n');
+}
+
+/** Embedded sample header: interleaved stereo float32 PCM compiled into the plugin. */
+function generateSampleHeader(sample) {
+  const L = [];
+  L.push('// GENERATED by tools/export-plugin.mjs — do not edit by hand.');
+  L.push('// Embedded WAV sample (interleaved stereo float32, L R L R ...).');
+  L.push('#pragma once');
+  L.push('');
+  L.push('namespace lk::gen {');
+  L.push('');
+  L.push(`inline constexpr int kSampleFrames = ${sample.frames};`);
+  const sr = Number(sample.sampleRate);
+  L.push(`inline constexpr double kSampleRate = ${Number.isInteger(sr) ? `${sr}.0` : String(sr)};`);
+  L.push('alignas(64) inline constexpr float kSampleData[] = {');
+  const data = sample.data;
+  const perLine = 12;
+  let line = [];
+  const flush = () => {
+    if (line.length) L.push(`    ${line.join(', ')},`);
+    line = [];
+  };
+  const fnum = (v) => {
+    if (!Number.isFinite(v) || v === 0) return '0.0f';
+    // 7 significant digits keeps source compact without audible quantization.
+    return `${Number(v.toPrecision(7))}f`;
+  };
+  for (let i = 0; i < data.length; i += 1) {
+    line.push(fnum(data[i]));
+    if (line.length >= perLine) flush();
+  }
+  flush();
+  if (data.length === 0) L.push('    0.0f,');
   L.push('};');
   L.push('');
   L.push('}  // namespace lk::gen');
@@ -309,10 +571,12 @@ function generateConfigHeader({ plugin, name, nodes, params }) {
 }
 
 /** macOS AUv2 Info.plist. AudioComponents entry describes the AUWrapperFactory. */
-function generateAuInfoPlist({ plugin, name, slug }) {
+function generateAuInfoPlist({ plugin, name, slug, kind = 'effect' }) {
   const version3 = /^[0-9]+\.[0-9]+\.[0-9]+$/.test(plugin.version) ? plugin.version : '1.0.0';
   const subtype = auSubtypeFromIdentity(plugin.identity);
   const manufacturer = 'Lkcp'; // LoopKit Creator Plugins (AU Ostype, 4 chars)
+  const isInstrument = kind === 'instrument';
+  const auType = isInstrument ? 'aumu' : 'aufx'; // music device vs effect
   const L = [];
   L.push('<?xml version="1.0" encoding="UTF-8"?>');
   L.push('<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">');
@@ -350,7 +614,7 @@ function generateAuInfoPlist({ plugin, name, slug }) {
   L.push('      <key>subtype</key>');
   L.push(`      <string>${subtype}</string>`);
   L.push('      <key>type</key>');
-  L.push('      <string>aufx</string>');
+  L.push(`      <string>${auType}</string>`);
   L.push('      <key>version</key>');
   L.push('      <integer>65536</integer>');
   L.push('    </dict>');
@@ -359,7 +623,7 @@ function generateAuInfoPlist({ plugin, name, slug }) {
   L.push('  <array>');
   L.push('    <dict>');
   L.push('      <key>Inputs</key>');
-  L.push('      <string>2</string>');
+  L.push(`      <string>${isInstrument ? '0' : '2'}</string>`);
   L.push('      <key>Outputs</key>');
   L.push('      <string>2</string>');
   L.push('    </dict>');
@@ -370,7 +634,7 @@ function generateAuInfoPlist({ plugin, name, slug }) {
   return { text: L.join('\n'), subtype, manufacturer, bundleId: `com.loopkit.creator.${slug}` };
 }
 
-function generateCMakeLists({ plugin, name, slug, sdkDir, target }) {
+function generateCMakeLists({ plugin, name, slug, sdkDir, target, hasSample = false }) {
   const version = /^[0-9]+\.[0-9]+\.[0-9]+$/.test(plugin.version) ? plugin.version : '1.0.0';
   const isMac = target === 'mac';
   const L = [];
@@ -408,6 +672,8 @@ function generateCMakeLists({ plugin, name, slug, sdkDir, target }) {
   L.push('add_library(lk_creator_dsp STATIC');
   L.push('  dsp/creator_delay.cpp');
   L.push('  dsp/creator_chain.cpp');
+  L.push('  dsp/creator_synth.cpp');
+  L.push('  dsp/creator_sampler.cpp');
   L.push(')');
   L.push('target_include_directories(lk_creator_dsp PUBLIC dsp/include)');
   L.push('if(MSVC)');
@@ -420,6 +686,7 @@ function generateCMakeLists({ plugin, name, slug, sdkDir, target }) {
   L.push('  SOURCES_LIST');
   L.push('    wrapper.cpp');
   L.push('    generated/lk_generated_config.h');
+  if (hasSample) L.push('    generated/lk_sample_data.h');
   L.push('    ${LK_VST3SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.cpp');
   L.push('    ${LK_VST3SDK_DIR}/public.sdk/source/vst/vstsinglecomponenteffect.h');
   L.push(')');
@@ -661,7 +928,7 @@ function main() {
   const argv = process.argv.slice(2);
   const flags = new Map();
   const positional = [];
-  const valueFlags = new Set(['--target', '--build-dir', '--sdk', '--arch', '--generator']);
+  const valueFlags = new Set(['--target', '--build-dir', '--sdk', '--arch', '--generator', '--kind', '--engine', '--sample', '--root']);
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (!a.startsWith('--')) {
@@ -677,12 +944,13 @@ function main() {
       fail(`unknown flag ${a}`);
     }
   }
+  const USAGE = 'usage: node tools/export-plugin.mjs <project.json> <outDir> [--target win|mac] [--kind effect|instrument] [--engine synth|sampler] [--sample <file.wav> [--root <0..127>]] [--no-build] [--build-dir <dir>] [--sdk <vst3sdkDir>] [--arch universal|native] [--generator <name>]';
   if (flags.has('--help') || flags.has('-h')) {
-    console.log('usage: node tools/export-plugin.mjs <project.json> <outDir> [--target win|mac] [--no-build] [--build-dir <dir>] [--sdk <vst3sdkDir>] [--arch universal|native] [--generator <name>]');
+    console.log(USAGE);
     return;
   }
   if (positional.length !== 2) {
-    fail('usage: node tools/export-plugin.mjs <project.json> <outDir> [--target win|mac] [--no-build] [--build-dir <dir>] [--sdk <vst3sdkDir>] [--arch universal|native] [--generator <name>]');
+    fail(USAGE);
   }
   const noBuild = flags.has('--no-build');
   const hostTarget = process.platform === 'darwin' ? 'mac' : (process.platform === 'win32' ? 'win' : null);
@@ -705,7 +973,36 @@ function main() {
   }
 
   const t0 = Date.now();
-  const desc = compileSpec(spec);
+  const kind = flags.get('--kind') || (spec && spec.plugin && spec.plugin.kind) || 'effect';
+  if (kind !== 'effect' && kind !== 'instrument') {
+    fail(`--kind must be effect or instrument (got "${kind}")`);
+  }
+  let engine = flags.get('--engine') || (spec && spec.plugin && spec.plugin.engine) || 'synth';
+  if (kind !== 'instrument') engine = 'synth';
+  if (kind === 'instrument' && engine !== 'synth' && engine !== 'sampler') {
+    fail(`--engine must be synth or sampler (got "${engine}")`);
+  }
+  let rootNote = 60;
+  if (flags.has('--root')) {
+    rootNote = Number(flags.get('--root'));
+    if (!Number.isInteger(rootNote) || rootNote < 0 || rootNote > 127) {
+      fail(`--root must be an integer 0..127 (got "${flags.get('--root')}")`);
+    }
+  }
+  let sample = null;
+  const desc = kind === 'instrument'
+    ? compileInstrumentSpec(spec, {
+        engine,
+        rootNote,
+        sample: (() => {
+          if (!flags.has('--sample')) return null;
+          const wavPath = flags.get('--sample');
+          if (!fs.existsSync(wavPath)) fail(`sample file not found: ${wavPath}`);
+          return parseWav(wavPath);
+        })(),
+      })
+    : compileSpec(spec);
+  if (kind === 'instrument' && desc.sample) sample = desc.sample;
   const { plugin, name, nodes, params } = desc;
   const uid = uidFromIdentity(plugin.identity);
   const slug = slugify(name);
@@ -722,19 +1019,26 @@ function main() {
   // Copy wrapper + core DSP sources into the generated build directory so the
   // export is reproducible from <buildDir> alone.
   fs.copyFileSync(WRAPPER_SRC, path.join(buildDir, 'wrapper.cpp'));
-  for (const f of ['creator_chain.h', 'creator_delay.h']) {
+  for (const f of ['creator_chain.h', 'creator_delay.h', 'creator_synth.h', 'creator_sampler.h', 'creator_envelope.h']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'include', 'lk', f), path.join(buildDir, 'dsp', 'include', 'lk', f));
   }
-  for (const f of ['creator_chain.cpp', 'creator_delay.cpp']) {
+  for (const f of ['creator_chain.cpp', 'creator_delay.cpp', 'creator_synth.cpp', 'creator_sampler.cpp']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'src', f), path.join(buildDir, 'dsp', f));
   }
-  fs.writeFileSync(path.join(buildDir, 'generated', 'lk_generated_config.h'), generateConfigHeader(desc));
+  fs.writeFileSync(
+    path.join(buildDir, 'generated', 'lk_generated_config.h'),
+    generateConfigHeader({ ...desc, kind: desc.kind || 'effect', engine: desc.engine || 'synth', sample: desc.sample || null }),
+  );
+  const hasSample = !!(desc.sample && desc.sample.data && desc.sample.data.length);
+  if (hasSample) {
+    fs.writeFileSync(path.join(buildDir, 'generated', 'lk_sample_data.h'), generateSampleHeader(desc.sample));
+  }
   let auInfo = null;
   if (target === 'mac') {
-    auInfo = generateAuInfoPlist({ plugin, name, slug });
+    auInfo = generateAuInfoPlist({ plugin, name, slug, kind });
     fs.writeFileSync(path.join(buildDir, 'generated', 'au-info.plist'), auInfo.text);
   }
-  fs.writeFileSync(path.join(buildDir, 'CMakeLists.txt'), generateCMakeLists({ plugin, name, slug, sdkDir, target }));
+  fs.writeFileSync(path.join(buildDir, 'CMakeLists.txt'), generateCMakeLists({ plugin, name, slug, sdkDir, target, hasSample }));
   // Keep the original project document next to the generated sources.
   fs.writeFileSync(path.join(buildDir, 'project.json'), JSON.stringify(spec, null, 2) + '\n');
 
@@ -742,13 +1046,27 @@ function main() {
     ok: false,
     target,
     host: process.platform,
+    kind,
+    engine: kind === 'instrument' ? engine : null,
     plugin: {
       name, slug, vendor: plugin.vendor, version: plugin.version, identity: plugin.identity, fuid: uid.fuid,
       ...(auInfo ? { auSubtype: auInfo.subtype, auManufacturer: auInfo.manufacturer, bundleId: auInfo.bundleId } : {}),
     },
     nodes: nodes.map((n) => ({ id: n.id, module: n.module, code: n.code, paramCount: n.paramCount })),
     paramCount: params.length,
-    params: params.map((p) => ({ tag: p.tag, title: p.title, units: p.units || null, min: p.min, max: p.max, def: p.def, isBool: p.isBool })),
+    params: params.map((p) => ({ tag: p.tag, title: p.title, units: p.units || null, min: p.min, max: p.max, def: p.def, isBool: p.isBool, steps: p.steps || 0 })),
+    ...(sample ? {
+      sample: {
+        file: toNative(sample.file),
+        frames: sample.frames,
+        sampleRate: sample.sampleRate,
+        channels: sample.channels,
+        bits: sample.bits,
+        format: sample.format === 3 ? 'float32' : `pcm${sample.bits}`,
+        sha256: sample.sha256,
+        rootNote,
+      },
+    } : {}),
     buildDir: toNative(buildDir),
     bundle: null,
     dll: null,

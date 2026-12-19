@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "catalogVersion": "0.1.0",
+  "plugin": {"identity":"2b0f5a7c-4d3e-4f8a-9c61-7a2e5d1b8f30","name":"Pulse Synth","vendor":"Example Developer","version":"1.0.0","kind":"instrument","engine":"synth","channels":2},
+  "assets":[]
+}

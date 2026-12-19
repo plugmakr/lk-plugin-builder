@@ -12,13 +12,16 @@ downloadable plug-ins on GitHub-hosted runners — no JUCE, no VSTGUI.
 ## Repository layout
 
 ```
-dsp/                      framework-agnostic DSP core (creator_chain, creator_delay)
-wrapper/wrapper.cpp       custom SingleComponentEffect VST3 wrapper (reads generated config header)
+dsp/                      framework-agnostic DSP core (creator_chain, creator_delay, creator_synth, creator_sampler, creator_envelope)
+wrapper/wrapper.cpp       custom SingleComponentEffect VST3 wrapper (effect + instrument modes via generated defines)
 tools/export-plugin.mjs   spec JSON -> generated C++ config + CMake -> native build
 tools/creatorSpec.mjs     authoritative project-v1 validator (copy of lk-live server/functions-server/creatorSpec.mjs)
 tools/zip-dir.mjs         dependency-free zip writer used to package the artifact
-fixtures/echo-effect.project.json   example spec ("Echo Lab")
-.github/workflows/build.yml         workflow_dispatch pipeline
+host/                     minimal Windows VST3 host load test (effect + --instrument modes)
+fixtures/echo-effect.project.json     example effect spec ("Echo Lab")
+fixtures/synth-instrument.project.json   example synth instrument spec
+fixtures/sampler-instrument.project.json example sampler instrument spec (needs --sample)
+.github/workflows/build.yml           workflow_dispatch pipeline
 ```
 
 ## Using the workflow
@@ -43,6 +46,12 @@ gh run download <run-id> -R plugmakr/lk-plugin-builder -n lk-plugin-smoke1-win -
 | `spec_b64` | string | Base64 of the project-v1 JSON document (whitespace ignored) |
 | `build_id` | string | Short id (`A-Za-z0-9._-`, max 48 chars); used in the run name and artifact name |
 | `target` | string | `win` or `mac` |
+| `kind` | string (optional) | `effect` (default/empty) or `instrument` |
+| `engine` | string (optional) | `synth` (default) or `sampler`, used when `kind=instrument` |
+| `sample_wav_b64` | string (optional) | Base64 PCM16/24/32 or float32 WAV (<= 20000 base64 chars); decoded to `work/in/sample.wav`, passed with `--sample ... --root 60` |
+
+Instrument runs keep effect specs untouched: when `kind`/`engine`/`sample_wav_b64` are omitted the
+exporter runs exactly the previous effect path.
 
 ### Artifacts
 
@@ -107,11 +116,62 @@ node tools/export-plugin.mjs fixtures/echo-effect.project.json ./out --target ma
 node tools/export-plugin.mjs fixtures/echo-effect.project.json ./out \
   --target win --build-dir ./build --sdk C:/path/to/vst3sdk
 node tools/zip-dir.mjs ./out lk-plugin-demo-win.zip
+
+# Instrument (synth): MIDI event in + stereo audio out, no audio input
+node tools/export-plugin.mjs fixtures/synth-instrument.project.json ./out-synth \
+  --kind instrument --engine synth --target win
+# Instrument (sampler): embeds a WAV sample as a C++ float array (PCM16/24/32 or float32, mono/stereo)
+node tools/export-plugin.mjs fixtures/sampler-instrument.project.json ./out-sampler \
+  --kind instrument --engine sampler --sample C:/path/to/sine-2s-48k.wav --root 60 --target win
+
+# Host load test (build once with cmake from host/)
+lk_vst3_loadtest.exe "<...>.vst3/Contents/x86_64-win/<Name>.vst3"              # effect
+lk_vst3_loadtest.exe "<...>.vst3/Contents/x86_64-win/<Name>.vst3" --instrument # instrument
 ```
 
-Options: `--target win|mac`, `--no-build`, `--build-dir <dir>`, `--sdk <vst3sdkDir>`,
+Options: `--target win|mac`, `--kind effect|instrument`, `--engine synth|sampler`,
+`--sample <file.wav>`, `--root <0..127>`, `--no-build`, `--build-dir <dir>`, `--sdk <vst3sdkDir>`,
 `--arch universal|native`, `--generator <cmake generator>`. Environment: `LK_VST3SDK_DIR`,
 `LK_VST3SDK_TAG`, `LK_CMAKE`, `LK_GENERATOR`, `LK_MAC_ARCH`, `LK_MAC_CODESIGN_IDENTITY`.
+
+### Instrument spec JSON
+
+```json
+{
+  "schemaVersion": 1,
+  "catalogVersion": "0.1.0",
+  "plugin": {
+    "identity": "2b0f5a7c-4d3e-4f8a-9c61-7a2e5d1b8f30",
+    "name": "Pulse Synth",
+    "vendor": "Example Developer",
+    "version": "1.0.0",
+    "kind": "instrument",
+    "engine": "synth",
+    "channels": 2
+  },
+  "params": { "FilterCutoff": 1200, "Loop": false },
+  "assets": []
+}
+```
+
+`kind` and `engine` may come from the spec or the CLI (`--kind/--engine` override). `params` is
+optional and overrides default values by parameter name. Sampler builds require
+`--sample <file.wav>`; the WAV is parsed in JS (PCM 16/24/32-bit or float32, mono/stereo) and written
+to `generated/lk_sample_data.h` as interleaved stereo float32 PCM compiled into the plugin.
+Unsupported WAV formats fail the export.
+
+Instrument parameter tables (tags in order):
+
+* **synth (22)** — OSC1 WAVE, OSC2 WAVE, OSC MIX, OSC2 DETUNE (st), AMP ATTACK/DECAY/SUSTAIN/RELEASE,
+  FILTER TYPE/CUTOFF/RESONANCE/ENV AMOUNT/ATTACK/DECAY/SUSTAIN/RELEASE, LFO RATE/DEPTH/WAVE/TARGET/AMOUNT,
+  MASTER GAIN.
+* **sampler (8)** — ROOT NOTE, PITCH TRANSPOSE (st), LOOP (toggle), AMP ATTACK/DECAY/SUSTAIN/RELEASE, GAIN.
+
+Instrument wrapper: `PClassInfo` subcategory `Instrument|Synth` (AUv2 Info.plist type `aumu`, 0 in /
+2 out), MIDI event input bus 0 (NoteOn/NoteOff; raw MIDI CC120/123 fallback), one stereo audio output
+bus, sample-accurate event offsets, `outBus.silenceFlags` set when output is silent/no voices active,
+state saved as `LKI1` magic + version + param count + raw float32 plain values. Effect builds keep
+`LKC_PLUGIN_KIND 0` and the original `LKC1` state format and `Fx` subcategory unchanged.
 
 Requires Node 18+, CMake 3.25+ (4.x works, `CMAKE_POLICY_VERSION_MINIMUM=3.5` is passed), and on
 Windows the MSVC x64 toolchain; on macOS Xcode command line tools.

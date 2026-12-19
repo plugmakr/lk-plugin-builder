@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "catalogVersion": "0.1.0",
+  "plugin": {"identity":"7c9e3a51-1b6d-4e2f-8a04-5d3c9f2b6e18","name":"Sine Sampler","vendor":"Example Developer","version":"1.0.0","kind":"instrument","engine":"sampler","channels":2},
+  "params": {"Loop": false, "Gain": 1.0},
+  "assets":[]
+}
