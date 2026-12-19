@@ -28,7 +28,11 @@ enum class ModuleCode : int {
   BitCrusher = 10,
   NoiseGate = 11,
   Tremolo = 12,
+  GateSeq = 13,
 };
+
+// Number of registered effect module codes (1..kEffectModuleCount).
+inline constexpr int kEffectModuleCount = 13;
 
 inline constexpr int kMaxNodes = 12;
 inline constexpr int kMaxParamsPerEffect = 8;

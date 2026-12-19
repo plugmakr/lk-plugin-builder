@@ -691,6 +691,7 @@ function generateCMakeLists({ plugin, name, slug, sdkDir, target, hasSample = fa
   L.push('add_library(lk_creator_dsp STATIC');
   L.push('  dsp/creator_delay.cpp');
   L.push('  dsp/creator_chain.cpp');
+  L.push('  dsp/creator_seq.cpp');
   L.push('  dsp/creator_synth.cpp');
   L.push('  dsp/creator_sampler.cpp');
   L.push('  dsp/creator_arp.cpp');
@@ -1042,7 +1043,7 @@ function main() {
   for (const f of ['creator_chain.h', 'creator_delay.h', 'creator_synth.h', 'creator_sampler.h', 'creator_envelope.h', 'creator_arp.h']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'include', 'lk', f), path.join(buildDir, 'dsp', 'include', 'lk', f));
   }
-  for (const f of ['creator_chain.cpp', 'creator_delay.cpp', 'creator_synth.cpp', 'creator_sampler.cpp', 'creator_arp.cpp']) {
+  for (const f of ['creator_chain.cpp', 'creator_seq.cpp', 'creator_delay.cpp', 'creator_synth.cpp', 'creator_sampler.cpp', 'creator_arp.cpp']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'src', f), path.join(buildDir, 'dsp', f));
   }
   fs.writeFileSync(

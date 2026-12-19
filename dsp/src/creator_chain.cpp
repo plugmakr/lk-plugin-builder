@@ -6,6 +6,7 @@
 #include "lk/creator_chain.h"
 
 #include "lk/creator_delay.h"
+#include "lk/creator_seq.h"
 
 #include <algorithm>
 #include <cmath>
@@ -756,6 +757,65 @@ class TremoloEffect : public BaseEffect {
   float phase_ = 0.0f;
 };
 
+// ── gateSeq ────────────────────────────────────────────────────────────────
+// 16-step rhythmic gate wrapping StepSequencer (lk/creator_seq.h). ParamDef
+// table mirrors StepSequencer::paramDefs() exactly (asserted by test_chain);
+// there is no separate bypass param: mix 0 is a bit-exact passthrough.
+const ParamDef kGateSeqDefs[] = {
+    {"rateHz", kSeqRateHzMin, kSeqRateHzMax, kSeqRateHzDefault, false},
+    {"length", 1, static_cast<float>(kSeqMaxSteps), static_cast<float>(kSeqLengthDefault), false},
+    {"pattern", 0, 65535, static_cast<float>(kSeqPatternDefault), false},
+    {"smoothMs", kSeqSmoothMsMin, kSeqSmoothMsMax, kSeqSmoothMsDefault, false},
+    {"depth", 0, 1, kSeqDepthDefault, false},
+    {"mix", 0, 1, kSeqMixDefault, false},
+};
+class GateSeqEffect : public BaseEffect {
+ public:
+  GateSeqEffect() : BaseEffect(kGateSeqDefs, kSeqParamCount) {}
+  int moduleCode() const noexcept override { return static_cast<int>(ModuleCode::GateSeq); }
+
+ protected:
+  bool onPrepare() override {
+    if (!inner_.prepare(sr_)) return false;
+    apply();
+    return true;
+  }
+  void onReset() noexcept override {
+    apply();
+    inner_.reset();
+  }
+  void render(float* l, float* r, int n) noexcept override { (void)l; (void)r; (void)n; }
+  // BaseEffect::process treats the LAST param as a bypass crossfade, but the
+  // last gateSeq param is mix which StepSequencer applies itself; override
+  // process() so mix is applied exactly once.
+  void process(float* l, float* r, int frames) noexcept override {
+    if (!prepared_ || !l || !r || frames <= 0) return;
+    const float k = 1.0f - std::exp(-static_cast<float>(frames) / static_cast<float>(sr_ * 0.02));
+    for (int i = 0; i < n_; ++i) {
+      cur_[i] += (target_[i] - cur_[i]) * k;
+      const float tol = 1e-6f * std::max(1.0f, std::fabs(target_[i]));
+      if (std::fabs(target_[i] - cur_[i]) < tol) cur_[i] = target_[i];
+    }
+    apply();
+    inner_.process(l, r, frames);
+    for (int i = 0; i < frames; ++i) {
+      if (!std::isfinite(l[i])) l[i] = 0.0f;
+      if (!std::isfinite(r[i])) r[i] = 0.0f;
+    }
+  }
+
+ private:
+  void apply() noexcept {
+    inner_.setParam(SeqParam::RateHz, cur_[0]);
+    inner_.setParam(SeqParam::Length, cur_[1]);
+    inner_.setParam(SeqParam::Pattern, cur_[2]);
+    inner_.setParam(SeqParam::SmoothMs, cur_[3]);
+    inner_.setParam(SeqParam::Depth, cur_[4]);
+    inner_.setParam(SeqParam::Mix, cur_[5]);
+  }
+  StepSequencer inner_;
+};
+
 }  // namespace
 
 std::unique_ptr<Effect> createEffect(int moduleCode) {
@@ -772,6 +832,7 @@ std::unique_ptr<Effect> createEffect(int moduleCode) {
     case ModuleCode::BitCrusher: return std::unique_ptr<Effect>(new BitCrusherEffect());
     case ModuleCode::NoiseGate: return std::unique_ptr<Effect>(new NoiseGateEffect());
     case ModuleCode::Tremolo: return std::unique_ptr<Effect>(new TremoloEffect());
+    case ModuleCode::GateSeq: return std::unique_ptr<Effect>(new GateSeqEffect());
   }
   return nullptr;
 }
@@ -782,6 +843,7 @@ void dumpRegistryJson() {
       {1, "stereoDelay"}, {2, "toneEQ"},   {3, "lowPass"},   {4, "saturator"},
       {5, "compressor"},  {6, "limiter"},  {7, "reverb"},    {8, "chorus"},
       {9, "widener"},     {10, "bitCrusher"}, {11, "noiseGate"}, {12, "tremolo"},
+      {13, "gateSeq"},
   };
   std::printf("{\"modules\":[");
   bool firstModule = true;
