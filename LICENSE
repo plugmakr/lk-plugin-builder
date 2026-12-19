@@ -1,0 +1,6 @@
+Copyright (c) LoopKit. All rights reserved.
+
+This repository is proprietary source code of LoopKit. It is public solely so that
+LoopKit Creator builds can run on GitHub-hosted CI runners. No license is granted to
+copy, modify, distribute, sublicense or use this code or the plug-ins built from it,
+except as expressly permitted in writing by LoopKit.

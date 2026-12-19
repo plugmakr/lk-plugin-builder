@@ -1,0 +1,314 @@
+name: build
+
+# LoopKit Creator native export CI.
+# Turns a project-v1 JSON spec (base64) into downloadable native plug-ins:
+#   target=win -> <Name>.vst3 (x86_64 VST3 bundle) + <slug>.export.json
+#   target=mac -> <Name>.vst3 + <Name>.component (AUv2, VST3 SDK auwrapper) + <slug>.export.json
+# Every run produces one artifact zip: lk-plugin-<build_id>-<target>.zip
+
+on:
+  workflow_dispatch:
+    inputs:
+      spec_b64:
+        description: "Base64-encoded project-v1 spec JSON (single line, e.g. base64 -w0 project.json)"
+        required: true
+        type: string
+      build_id:
+        description: "Short build id (A-Z a-z 0-9 . _ -) used in the run name and artifact name"
+        required: true
+        type: string
+      target:
+        description: "Target platform: 'win' (windows-latest VST3) or 'mac' (macos-latest VST3 + AUv2)"
+        required: true
+        default: win
+        type: string
+
+run-name: lkc-${{ inputs.build_id }}-${{ inputs.target }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lkc-${{ inputs.build_id }}-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Windows: VST3 (x86_64, MSVC, Visual Studio generator)
+  # ---------------------------------------------------------------------------
+  windows:
+    if: ${{ inputs.target == 'win' }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      LK_TARGET: win
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Validate inputs and toolchain
+        env:
+          SPEC_B64: ${{ inputs.spec_b64 }}
+          BUILD_ID: ${{ inputs.build_id }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BUILD_ID" =~ ^[A-Za-z0-9._-]{1,48}$ ]]; then
+            echo "::error::build_id must match ^[A-Za-z0-9._-]{1,48}$ (got '$BUILD_ID')"; exit 1
+          fi
+          if [ "$TARGET" != "win" ]; then echo "::error::target mismatch"; exit 1; fi
+          if [ -z "${SPEC_B64//[[:space:]]/}" ]; then echo "::error::spec_b64 is empty"; exit 1; fi
+          node --version
+          cmake --version
+          echo "runner=$RUNNER_OS arch=$RUNNER_ARCH"
+
+      - name: Decode project spec
+        env:
+          SPEC_B64: ${{ inputs.spec_b64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/in work/out
+          node -e "const fs=require('fs'); const b=process.env.SPEC_B64.replace(/\s+/g,''); fs.writeFileSync('work/in/project.json', Buffer.from(b,'base64'));"
+          node -e "const s=JSON.parse(require('fs').readFileSync('work/in/project.json','utf8')); console.log('spec ok: plugin=' + s.plugin.name + ' schema=' + s.schemaVersion)"
+          cat work/in/project.json
+
+      - name: Restore VST3 SDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .sdk
+          key: vst3sdk-${{ runner.os }}-v3.8.1_build_84-v1
+
+      # SDK is cloned by the exporter on a cache miss: steinbergmedia/vst3sdk at tag
+      # v3.8.1_build_84, shallow, submodules base + pluginterfaces + public.sdk + cmake only (no vstgui).
+      - name: Export Windows VST3
+        run: |
+          set -euo pipefail
+          node tools/export-plugin.mjs work/in/project.json work/out \
+            --target win --build-dir work/build --sdk .sdk/vst3sdk \
+            | tee work/export.stdout.json
+
+      - name: Save VST3 SDK cache
+        if: always() && steps.sdk-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .sdk
+          key: vst3sdk-${{ runner.os }}-v3.8.1_build_84-v1
+
+      - name: Package artifact
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
+          ZIP="lk-plugin-${BUILD_ID}-win.zip"
+          node tools/zip-dir.mjs work/out "$ZIP"
+          echo "--- artifact contents ---"
+          ls -la work/out
+          find work/out -maxdepth 4 \( -type f -o -type d \) | sort
+          ls -l "$ZIP"
+          echo "ZIP_PATH=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Upload plug-in artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk-plugin-${{ inputs.build_id }}-win
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk-plugin-${{ inputs.build_id }}-win-logs
+          path: |
+            work/build/build.log
+            work/out/*.export.json
+            work/export.stdout.json
+          retention-days: 3
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # macOS: VST3 + AUv2 (Xcode generator, universal arm64 + x86_64 when possible)
+  # ---------------------------------------------------------------------------
+  macos:
+    if: ${{ inputs.target == 'mac' }}
+    runs-on: macos-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The VST3 SDK defaults to 10.13, which modern Xcode refuses for arm64 slices.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Validate inputs and toolchain
+        env:
+          SPEC_B64: ${{ inputs.spec_b64 }}
+          BUILD_ID: ${{ inputs.build_id }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$BUILD_ID" =~ ^[A-Za-z0-9._-]{1,48}$ ]]; then
+            echo "::error::build_id must match ^[A-Za-z0-9._-]{1,48}$ (got '$BUILD_ID')"; exit 1
+          fi
+          if [ "$TARGET" != "mac" ]; then echo "::error::target mismatch"; exit 1; fi
+          if [ -z "${SPEC_B64//[[:space:]]/}" ]; then echo "::error::spec_b64 is empty"; exit 1; fi
+          node --version
+          cmake --version
+          xcodebuild -version
+          uname -m
+          echo "runner=$RUNNER_OS arch=$RUNNER_ARCH"
+
+      - name: Decode project spec
+        env:
+          SPEC_B64: ${{ inputs.spec_b64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/in work/out
+          node -e "const fs=require('fs'); const b=process.env.SPEC_B64.replace(/\s+/g,''); fs.writeFileSync('work/in/project.json', Buffer.from(b,'base64'));"
+          node -e "const s=JSON.parse(require('fs').readFileSync('work/in/project.json','utf8')); console.log('spec ok: plugin=' + s.plugin.name + ' schema=' + s.schemaVersion)"
+          cat work/in/project.json
+
+      - name: Restore VST3 SDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          # .sdk/vst3sdk includes <sdk>/external.apple.audiounitsdk (apple/AudioUnitSDK) on macOS.
+          path: .sdk
+          key: vst3sdk-${{ runner.os }}-v3.8.1_build_84-v1
+
+      # On a cache miss the exporter clones:
+      #   steinbergmedia/vst3sdk @ v3.8.1_build_84 (shallow; submodules base, pluginterfaces, public.sdk, cmake; no vstgui)
+      #   apple/AudioUnitSDK -> <sdk>/external.apple.audiounitsdk (needed by the SDK's AUv2 wrapper cmake)
+      - name: Export macOS VST3 + AUv2
+        run: |
+          set -euo pipefail
+          # The SDK's AUv2 post-build step copies the .component into ~/Library/Audio/Plug-Ins/Components.
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          node tools/export-plugin.mjs work/in/project.json work/out \
+            --target mac --build-dir work/build --sdk .sdk/vst3sdk \
+            | tee work/export.stdout.json
+
+      - name: Save VST3 SDK cache
+        if: always() && steps.sdk-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .sdk
+          key: vst3sdk-${{ runner.os }}-v3.8.1_build_84-v1
+
+      # Optional: only runs when the Apple signing secrets are configured. Without them the
+      # artifacts stay ad-hoc signed / unsigned (local DAWs load unsigned plug-ins).
+      - name: Codesign + notarize (optional, skipped without secrets)
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APPLE_APP_PASSWORD: ${{ secrets.NOTARY_APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERT_P12_BASE64:-}" ]; then
+            echo "::notice title=Unsigned macOS build::APPLE_CERT_P12_BASE64 secret not set - artifacts are ad-hoc signed and not notarized (fine for local DAW use)."
+            for b in work/out/*.vst3 work/out/*.component; do
+              [ -e "$b" ] || continue
+              echo "--- $b"; codesign -dv --verbose=2 "$b" 2>&1 | head -8 || true
+            done
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/lkc-signing.keychain-db"
+          KC_PW="$(openssl rand -base64 24)"
+          node -e "require('fs').writeFileSync(process.argv[1], Buffer.from(process.env.APPLE_CERT_P12_BASE64.replace(/\\s+/g,''),'base64'))" "$RUNNER_TEMP/lkc-cert.p12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$RUNNER_TEMP/lkc-cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          IDENTITY="$(security find-identity -v -p codesigning "$KC" | awk '/Developer ID Application/{print $2; exit}')"
+          if [ -z "$IDENTITY" ]; then echo "::error::no 'Developer ID Application' identity found in imported p12"; security find-identity -v -p codesigning "$KC" || true; exit 1; fi
+          echo "signing identity: $IDENTITY"
+          shopt -s nullglob
+          for vst in work/out/*.vst3; do
+            codesign --force --options runtime --timestamp --sign "$IDENTITY" "$vst"
+          done
+          for comp in work/out/*.component; do
+            # Sign the embedded VST3 first (innermost), then the AU wrapper.
+            if [ -d "$comp/Contents/Resources/plugin.vst3" ]; then
+              codesign --force --options runtime --timestamp --sign "$IDENTITY" "$comp/Contents/Resources/plugin.vst3"
+            fi
+            codesign --force --options runtime --timestamp --sign "$IDENTITY" "$comp"
+          done
+          for b in work/out/*.vst3 work/out/*.component; do
+            codesign --verify --deep --strict --verbose=2 "$b"
+          done
+          if [ -n "${NOTARY_APPLE_ID:-}" ] && [ -n "${NOTARY_APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            for b in work/out/*.vst3 work/out/*.component; do
+              base="$(basename "$b")"
+              ditto -c -k --keepParent "$b" "$RUNNER_TEMP/$base.zip"
+              xcrun notarytool submit "$RUNNER_TEMP/$base.zip" \
+                --apple-id "$NOTARY_APPLE_ID" --password "$NOTARY_APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              xcrun stapler staple "$b"
+              xcrun stapler validate "$b"
+            done
+            echo "macOS signing: codesigned + notarized + stapled"
+          else
+            echo "::notice title=Notarization skipped::NOTARY_APPLE_ID / NOTARY_APPLE_APP_PASSWORD / APPLE_TEAM_ID not all set - artifacts are codesigned but not notarized."
+            echo "macOS signing: codesigned (not notarized)"
+          fi
+
+      - name: Package artifact
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
+          ZIP="lk-plugin-${BUILD_ID}-mac.zip"
+          node tools/zip-dir.mjs work/out "$ZIP"
+          echo "--- artifact contents ---"
+          ls -la work/out
+          for b in work/out/*.vst3 work/out/*.component; do
+            [ -e "$b" ] || continue
+            echo "== $b"
+            find "$b" -maxdepth 4 \( -type f -o -type l \) -exec ls -la {} \;
+            find "$b" -type f -perm +111 -exec file {} \; 2>/dev/null || true
+          done
+          ls -l "$ZIP"
+          echo "ZIP_PATH=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Upload plug-in artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk-plugin-${{ inputs.build_id }}-mac
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lk-plugin-${{ inputs.build_id }}-mac-logs
+          path: |
+            work/build/build.log
+            work/out/*.export.json
+            work/export.stdout.json
+          retention-days: 3
+          if-no-files-found: ignore
