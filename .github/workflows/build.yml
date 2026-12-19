@@ -140,7 +140,7 @@ jobs:
           if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ] || [ -n "${SAMPLE_URL:-}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
           node tools/export-plugin.mjs work/in/project.json work/out \
             --target win --build-dir work/build --sdk .sdk/vst3sdk \
-            "${EXTRA[@]}" | tee work/export.stdout.json
+            ${EXTRA[@]+"${EXTRA[@]}"} | tee work/export.stdout.json
 
       - name: Save VST3 SDK cache
         if: always() && steps.sdk-cache.outputs.cache-hit != 'true'
@@ -277,7 +277,7 @@ jobs:
           if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ] || [ -n "${SAMPLE_URL:-}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
           node tools/export-plugin.mjs work/in/project.json work/out \
             --target mac --build-dir work/build --sdk .sdk/vst3sdk \
-            "${EXTRA[@]}" | tee work/export.stdout.json
+            ${EXTRA[@]+"${EXTRA[@]}"} | tee work/export.stdout.json
 
       - name: Save VST3 SDK cache
         if: always() && steps.sdk-cache.outputs.cache-hit != 'true'
