@@ -64,7 +64,8 @@ size + SHA-256, `moduleinfo.json` path, SDK dir/tag/commit, generator and timing
   `cmake` submodules — **no vstgui**. The SDK tree is cached with `actions/cache`
   (`vst3sdk-<runner.os>-v3.8.1_build_84-v1`, path `.sdk`); on a cache miss `tools/export-plugin.mjs`
   clones it into `.sdk/vst3sdk`.
-* **Windows**: CMake `Visual Studio 17 2022` generator, `-A x64`, MSVC Release; `smtg_add_vst3plugin`
+* **Windows**: CMake `Visual Studio 17 2022` generator (auto-detected from the installed MSVC via
+  `vswhere`, override with `--generator`), `-A x64`, MSVC Release; `smtg_add_vst3plugin`
   with `SMTG_CREATE_BUNDLE_FOR_WINDOWS=ON` produces `<Name>.vst3/Contents/x86_64-win/<Name>.vst3`;
   the SDK validator and moduleinfotool run as post-build steps.
 * **macOS**: CMake `Xcode` generator (required by the SDK's AUv2 module).

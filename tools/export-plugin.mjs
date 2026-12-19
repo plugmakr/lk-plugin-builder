@@ -545,6 +545,24 @@ function resolveCmake() {
   fail('cmake not found (set LK_CMAKE or add cmake to PATH)');
 }
 
+/** Pick the Visual Studio generator matching the installed MSVC toolchain. */
+function detectWindowsGenerator() {
+  const vswhere = 'C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe';
+  if (fs.existsSync(vswhere)) {
+    const r = runCapture(vswhere, [
+      '-latest', '-products', '*',
+      '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+      '-property', 'installationVersion',
+    ]);
+    const ver = (r.stdout || '').trim().split(/\r?\n/)[0] || '';
+    const major = parseInt(ver.split('.')[0], 10);
+    if (major === 17) return 'Visual Studio 17 2022';
+    if (major === 18) return 'Visual Studio 18 2026';
+    if (major === 16) return 'Visual Studio 16 2019';
+  }
+  return 'Visual Studio 17 2022';
+}
+
 function runLogged(cmd, args, logFile, label, timeoutMs) {
   const fd = fs.openSync(logFile, 'a');
   fs.writeSync(fd, `\n$ ${cmd} ${args.join(' ')}\n`);
@@ -752,7 +770,7 @@ function main() {
 
   const isMac = target === 'mac';
   const generator = flags.get('--generator') || process.env.LK_GENERATOR
-    || (isMac ? 'Xcode' : 'Visual Studio 17 2022');
+    || (isMac ? 'Xcode' : detectWindowsGenerator());
 
   const configureArgs = [
     '-S', toNative(buildDir),
