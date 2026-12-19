@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "catalogVersion": "0.1.0",
+  "plugin": {"identity":"8f927c33-b81a-4625-a502-35a280e68414","name":"Echo Lab","vendor":"Example Developer","version":"1.0.0","kind":"effect","channels":2},
+  "nodes":[
+    {"id":"input","module":"audioInput","version":1,"params":{}},
+    {"id":"delay","module":"stereoDelay","version":1,"params":{"timeMs":375,"feedback":0.35,"mix":0.25,"bypass":false}},
+    {"id":"output","module":"audioOutput","version":1,"params":{}}
+  ],
+  "connections":[
+    {"from":{"node":"input","port":"out"},"to":{"node":"delay","port":"in"}},
+    {"from":{"node":"delay","port":"out"},"to":{"node":"output","port":"in"}}
+  ],
+  "gui":{"width":640,"height":260,"controls":[
+    {"id":"timeControl","kind":"knob","label":"TIME","x":40,"y":60,"width":120,"height":140,"node":"delay","param":"timeMs"},
+    {"id":"feedbackControl","kind":"knob","label":"FEEDBACK","x":190,"y":60,"width":120,"height":140,"node":"delay","param":"feedback"},
+    {"id":"mixControl","kind":"knob","label":"MIX","x":340,"y":60,"width":120,"height":140,"node":"delay","param":"mix"},
+    {"id":"bypassControl","kind":"switch","label":"BYPASS","x":490,"y":100,"width":110,"height":50,"node":"delay","param":"bypass"}
+  ]},
+  "assets":[]
+}
