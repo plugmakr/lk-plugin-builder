@@ -454,6 +454,9 @@ function generateCMakeLists({ plugin, name, slug, sdkDir, target }) {
     L.push('  if(EXISTS "${LK_VST3SDK_DIR}/' + AUDIOUNITSDK_DIRNAME + '/include")');
     L.push('    target_include_directories(' + AU_TARGET_NAME + ' PRIVATE "${LK_VST3SDK_DIR}/' + AUDIOUNITSDK_DIRNAME + '/include")');
     L.push('  endif()');
+    L.push('  # AudioUnitSDK headers use C++20 (concepts, std::span): compile the AU wrapper as C++20.');
+    L.push('  set_target_properties(' + AU_TARGET_NAME + ' PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)');
+    L.push('  target_compile_features(' + AU_TARGET_NAME + ' PRIVATE cxx_std_20)');
     L.push('else()');
     L.push('  message(WARNING "[lk] AUv2 target disabled (needs Xcode generator + SMTG_ENABLE_AUV2_BUILDS + AudioUnitSDK)")');
     L.push('endif()');
