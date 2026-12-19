@@ -30,7 +30,17 @@
 
 namespace lk::creator {
 
-enum class OscWave : int { Sine = 0, Triangle = 1, Saw = 2, Square = 3, Noise = 4 };
+// Wavetable (wave 5) uses a built-in, band-limited additive bank selected by
+// WtBank (0..3) and read at a morph position WtPos / Osc2WtPos (0..1). Banks:
+//   0 Classic  : sine, triangle, saw, square, pulse 25%, pulse 12.5%, organ, saw
+//   1 Organ    : sine -> additive organ (harmonics 1..8) sweep
+//   2 Pulse    : pulse-width sweep from square (50%) down to 6%
+//   3 Formant  : moving harmonic formant peak (harmonic 1..8)
+// Frames within a bank are linearly interpolated; band-limiting is octave
+// mip-mapped (7 levels, <=64 harmonics down to 1) so no extra PolyBLEP is
+// needed for the wavetable path. Waves 0..4 are untouched.
+enum class OscWave : int { Sine = 0, Triangle = 1, Saw = 2, Square = 3, Noise = 4, Wavetable = 5 };
+inline constexpr int kNumWtBanks = 4;
 enum class FilterType : int { LowPass = 0, HighPass = 1, BandPass = 2 };
 enum class LfoWave : int { Sine = 0, Triangle = 1, Saw = 2, Square = 3 };
 enum class LfoTarget : int { Off = 0, Pitch = 1, Cutoff = 2, Amplitude = 3 };
@@ -59,7 +69,10 @@ enum class SynthParam : int {
   LfoTarget = 19,      // LfoTarget 0..3
   LfoAmount = 20,      // 0..1
   MasterGain = 21,     // 0..1
-  Count = 22,
+  WtBank = 22,         // wavetable bank 0..kNumWtBanks-1 (integer, default 0)
+  WtPos = 23,          // osc1 wavetable morph position 0..1 (default 0)
+  Osc2WtPos = 24,      // osc2 wavetable morph position 0..1 (default 0)
+  Count = 25,
 };
 
 inline constexpr int kSynthParamCount = static_cast<int>(SynthParam::Count);

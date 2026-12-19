@@ -189,10 +189,23 @@ function humanizeParam(paramName, unit) {
 // instrument engines: fixed parameter tables (paramIndex == C++ enum order)
 // ---------------------------------------------------------------------------
 
+// Arp parameters use paramIndex values offset by LKC_ARP_PARAM_BASE (100) so
+// they cannot collide with the synth/sampler engine enum indices. Index 100
+// is the wrapper-level ARP ON toggle; 101..104 map to lk::creator::ArpParam
+// (Pattern, RateHz, Octaves, Gate).
+const ARP_PARAM_BASE = 100;
+const ARP_PARAMS = [
+  { name: 'ArpOn', title: 'ARP ON', units: '', min: 0, max: 1, def: 0, isBool: true, paramIndex: ARP_PARAM_BASE + 0 },
+  { name: 'ArpPattern', title: 'ARP PATTERN', units: '', min: 0, max: 3, def: 0, steps: 3, paramIndex: ARP_PARAM_BASE + 1 },
+  { name: 'ArpRate', title: 'ARP RATE', units: 'Hz', min: 0.1, max: 40, def: 4, steps: 0, paramIndex: ARP_PARAM_BASE + 2 },
+  { name: 'ArpOctaves', title: 'ARP OCTAVES', units: '', min: 1, max: 4, def: 1, steps: 3, paramIndex: ARP_PARAM_BASE + 3 },
+  { name: 'ArpGate', title: 'ARP GATE', units: '', min: 0, max: 1, def: 0.5, steps: 0, paramIndex: ARP_PARAM_BASE + 4 },
+];
+
 // Canonical order matches lk::creator::SynthParam (creator_synth.h).
 const SYNTH_PARAMS = [
-  { name: 'Wave', title: 'OSC1 WAVE', units: '', min: 0, max: 4, def: 2, steps: 4 },
-  { name: 'Osc2Wave', title: 'OSC2 WAVE', units: '', min: 0, max: 4, def: 3, steps: 4 },
+  { name: 'Wave', title: 'OSC1 WAVE', units: '', min: 0, max: 5, def: 2, steps: 5 },
+  { name: 'Osc2Wave', title: 'OSC2 WAVE', units: '', min: 0, max: 5, def: 3, steps: 5 },
   { name: 'Osc2Mix', title: 'OSC MIX', units: '', min: 0, max: 1, def: 0, steps: 0 },
   { name: 'Osc2Semi', title: 'OSC2 DETUNE', units: 'st', min: -24, max: 24, def: 0, steps: 48 },
   { name: 'AmpAttack', title: 'AMP ATTACK', units: 's', min: 0, max: 10, def: 0.005, steps: 0 },
@@ -213,6 +226,9 @@ const SYNTH_PARAMS = [
   { name: 'LfoTarget', title: 'LFO TARGET', units: '', min: 0, max: 3, def: 0, steps: 3 },
   { name: 'LfoAmount', title: 'LFO AMOUNT', units: '', min: 0, max: 1, def: 0.5, steps: 0 },
   { name: 'MasterGain', title: 'MASTER GAIN', units: '', min: 0, max: 1, def: 0.5, steps: 0 },
+  { name: 'WtBank', title: 'WT BANK', units: '', min: 0, max: 3, def: 0, steps: 3 },
+  { name: 'WtPos', title: 'WT POS', units: '', min: 0, max: 1, def: 0, steps: 0 },
+  { name: 'Osc2WtPos', title: 'OSC2 WT POS', units: '', min: 0, max: 1, def: 0, steps: 0 },
 ];
 
 // Subset of lk::creator::SamplerParam; paramIndex is the C++ enum value.
@@ -363,7 +379,9 @@ function compileInstrumentSpec(spec, { engine, rootNote, sample }) {
   let table;
   if (engine === 'synth') {
     table = SYNTH_PARAMS.map((p, i) => ({ ...p, paramIndex: i, isBool: false }));
-    if (table.length !== 22) fail('internal error: synth parameter table must match SynthParam::Count (22)');
+    if (table.length !== 25) fail('internal error: synth parameter table must match SynthParam::Count (25)');
+    // ARPEGGIATOR section (wrapper-level toggle + CreatorArp params), synth only.
+    table = table.concat(ARP_PARAMS.map((p) => ({ ...p, isBool: !!p.isBool })));
   } else {
     table = samplerParamTable(rootNote);
   }
@@ -480,6 +498,7 @@ function generateConfigHeader({ plugin, name, nodes, params, kind = 'effect', en
   L.push(`#define LKC_PLUGIN_KIND ${isInstrument ? 1 : 0}`);
   L.push(`#define LKC_ENGINE ${isInstrument && engine === 'sampler' ? 1 : 0}`);
   if (isInstrument && sample) L.push('#define LKC_SAMPLE_EMBEDDED 1');
+  L.push(`inline constexpr int kArpParamBase = ${ARP_PARAM_BASE};`);
   L.push('');
   L.push('struct ParamSpec {');
   L.push('  const char* title;');
@@ -674,6 +693,7 @@ function generateCMakeLists({ plugin, name, slug, sdkDir, target, hasSample = fa
   L.push('  dsp/creator_chain.cpp');
   L.push('  dsp/creator_synth.cpp');
   L.push('  dsp/creator_sampler.cpp');
+  L.push('  dsp/creator_arp.cpp');
   L.push(')');
   L.push('target_include_directories(lk_creator_dsp PUBLIC dsp/include)');
   L.push('if(MSVC)');
@@ -1019,10 +1039,10 @@ function main() {
   // Copy wrapper + core DSP sources into the generated build directory so the
   // export is reproducible from <buildDir> alone.
   fs.copyFileSync(WRAPPER_SRC, path.join(buildDir, 'wrapper.cpp'));
-  for (const f of ['creator_chain.h', 'creator_delay.h', 'creator_synth.h', 'creator_sampler.h', 'creator_envelope.h']) {
+  for (const f of ['creator_chain.h', 'creator_delay.h', 'creator_synth.h', 'creator_sampler.h', 'creator_envelope.h', 'creator_arp.h']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'include', 'lk', f), path.join(buildDir, 'dsp', 'include', 'lk', f));
   }
-  for (const f of ['creator_chain.cpp', 'creator_delay.cpp', 'creator_synth.cpp', 'creator_sampler.cpp']) {
+  for (const f of ['creator_chain.cpp', 'creator_delay.cpp', 'creator_synth.cpp', 'creator_sampler.cpp', 'creator_arp.cpp']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'src', f), path.join(buildDir, 'dsp', f));
   }
   fs.writeFileSync(

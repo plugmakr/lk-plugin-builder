@@ -5,9 +5,12 @@
 // real VST3 call path (initialize -> setupProcessing -> setActive ->
 // setProcessing -> process -> state save/load) and reports pass/fail.
 //
-// Usage: lk_vst3_loadtest.exe <path-to-inner-or-bundle .vst3> [--json] [--instrument]
+// Usage: lk_vst3_loadtest.exe <path-to-inner-or-bundle .vst3> [--json] [--instrument] [--arp]
 //   (effect mode by default: stereo in/out, DSP chain active + non-silent tail)
 //   (--instrument: MIDI event in + stereo out, note-on non-silent, note-off decay + silence flags)
+//   (--arp: require the arpeggiator check; in instrument mode it also runs automatically
+//    when the plug-in exposes an "ARP ON" parameter: enable ARP, hold one key, assert
+//    non-silent arpeggiated output, then NoteOff and assert decay to silence)
 
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/base/ipluginbase.h"
@@ -131,19 +134,21 @@ RmsResult measure(const float* l, const float* r, int n) {
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: lk_vst3_loadtest <plugin .vst3 path> [--json] [--instrument]\n");
+    std::fprintf(stderr, "usage: lk_vst3_loadtest <plugin .vst3 path> [--json] [--instrument] [--arp]\n");
     return 2;
   }
   bool instrumentMode = false;
+  bool requireArp = false;
   std::string target;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--instrument") instrumentMode = true;
+    else if (a == "--arp") { requireArp = true; instrumentMode = true; }
     else if (a == "--json") { /* accepted for compatibility */ }
     else if (target.empty()) target = a;
   }
   if (target.empty()) {
-    std::fprintf(stderr, "usage: lk_vst3_loadtest <plugin .vst3 path> [--json] [--instrument]\n");
+    std::fprintf(stderr, "usage: lk_vst3_loadtest <plugin .vst3 path> [--json] [--instrument] [--arp]\n");
     return 2;
   }
   std::printf("== LoopKit VST3 load test ==\n");
@@ -277,6 +282,9 @@ int main(int argc, char** argv) {
   check(paramCount > 0, "plugin exposes parameters");
   ParamID firstParamTag = 0;
   ParamValue firstParamDefault = 0.0;
+  ParamID arpOnTag = 0;
+  ParamValue arpOnDefault = 0.0;
+  bool hasArpParam = false;
   for (int32 i = 0; i < paramCount; ++i) {
     ParameterInfo pi{};
     if (ctrl->getParameterInfo(i, pi) != kResultOk) continue;
@@ -286,6 +294,11 @@ int main(int argc, char** argv) {
                 i, pi.id, tcharToAscii(pi.title).c_str(), tcharToAscii(pi.units).c_str(),
                 pi.stepCount, pi.flags, pi.defaultNormalizedValue, tcharToAscii(valStr).c_str());
     if (i == 0) { firstParamTag = pi.id; firstParamDefault = pi.defaultNormalizedValue; }
+    if (tcharToAscii(pi.title) == "ARP ON") {
+      hasArpParam = true;
+      arpOnTag = pi.id;
+      arpOnDefault = pi.defaultNormalizedValue;
+    }
   }
 
   // --- process (32-bit) ---
@@ -415,6 +428,90 @@ int main(int argc, char** argv) {
     check(relFinite, "instrument release processing stays finite");
     check(tailRms < 1e-4, "instrument decays to near-silence after note-off");
     check(lastSilence != 0, "instrument reports silence flags once voices are inactive");
+
+    // --- arpeggiator check (auto when ARP ON is exposed, or --arp) ---
+    if (requireArp) check(hasArpParam, "arpeggiator: plug-in exposes ARP ON parameter");
+    if (hasArpParam) {
+      ctrl->setParamNormalized(arpOnTag, 1.0);
+      double arpSumSq = 0.0;
+      long long arpFrames = 0;
+      bool arpFinite = true;
+      const int kArpOnBlocks = 94;  // 94 * 512 = 48128 frames (~1.00 s at 48 kHz)
+      for (int b = 0; b < kArpOnBlocks; ++b) {
+        events.clear();
+        if (b == 0) {
+          Event ev{};
+          ev.busIndex = 0;
+          ev.sampleOffset = 0;
+          ev.type = Event::kNoteOnEvent;
+          ev.noteOn.channel = 0;
+          ev.noteOn.pitch = 60;
+          ev.noteOn.velocity = 1.0f;
+          ev.noteOn.noteId = -1;
+          events.addEvent(ev);
+        }
+        data.inputEvents = &events;
+        std::memset(outL, 0, sizeof(outL));
+        std::memset(outR, 0, sizeof(outR));
+        const tresult pr = proc->process(data);
+        if (pr != kResultOk) { arpFinite = false; break; }
+        for (int i = 0; i < kBlock; ++i) {
+          if (!std::isfinite(outL[i]) || !std::isfinite(outR[i])) arpFinite = false;
+          arpSumSq += static_cast<double>(outL[i]) * outL[i] +
+                      static_cast<double>(outR[i]) * outR[i];
+        }
+        arpFrames += kBlock;
+      }
+      data.inputEvents = nullptr;
+      const double arpRms = arpFrames > 0 ? std::sqrt(arpSumSq / static_cast<double>(arpFrames * 2)) : 0.0;
+      std::printf("instrument arp on: midi=60 held, %d blocks (~%.2fs), rms=%.6f finite=%d\n",
+                  kArpOnBlocks, static_cast<double>(kArpOnBlocks * kBlock) / 48000.0, arpRms,
+                  arpFinite ? 1 : 0);
+      check(arpFinite, "arp process(kSample32) output finite");
+      check(arpRms > 1e-4, "arp ARP ON: held key produces non-silent arpeggiated output");
+
+      double arpTailSumSq = 0.0;
+      long long arpTailSamples = 0;
+      bool arpRelFinite = true;
+      uint32 arpLastSilence = 0;
+      for (int b = 0; b < kOffBlocks; ++b) {
+        events.clear();
+        if (b == 0) {
+          Event off{};
+          off.busIndex = 0;
+          off.sampleOffset = 0;
+          off.type = Event::kNoteOffEvent;
+          off.noteOff.channel = 0;
+          off.noteOff.pitch = 60;
+          off.noteOff.velocity = 0.0f;
+          off.noteOff.noteId = -1;
+          events.addEvent(off);
+        }
+        data.inputEvents = &events;
+        outBus.silenceFlags = 0;
+        std::memset(outL, 0, sizeof(outL));
+        std::memset(outR, 0, sizeof(outR));
+        const tresult pr = proc->process(data);
+        if (pr != kResultOk) { arpRelFinite = false; break; }
+        const RmsResult m = measure(outL, outR, kBlock);
+        if (!m.finite) arpRelFinite = false;
+        if (b >= kOffBlocks - kTailBlocks) {
+          arpTailSumSq += m.rms * m.rms * kBlock * 2;
+          arpTailSamples += kBlock * 2;
+        }
+        arpLastSilence = outBus.silenceFlags;
+      }
+      data.inputEvents = nullptr;
+      const double arpTailRms = arpTailSamples > 0 ? std::sqrt(arpTailSumSq / static_cast<double>(arpTailSamples)) : 1.0;
+      std::printf("instrument arp off: %d blocks (~%.2fs), tailRms=%.8f silenceFlags=0x%x finite=%d\n",
+                  kOffBlocks, static_cast<double>(kOffBlocks * kBlock) / 48000.0, arpTailRms, arpLastSilence,
+                  arpRelFinite ? 1 : 0);
+      check(arpRelFinite, "arp release processing stays finite");
+      check(arpTailRms < 1e-4, "arp NoteOff decays to near-silence");
+      check(arpLastSilence != 0, "arp reports silence flags once released");
+      // Restore ARP ON default so later checks see the original routing.
+      ctrl->setParamNormalized(arpOnTag, arpOnDefault);
+    }
   } else {
   bool procFinite = true;
   double procPeak = 0.0;

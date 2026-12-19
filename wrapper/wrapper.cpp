@@ -34,6 +34,9 @@
 #if LKC_PLUGIN_KIND
 #include "lk/creator_sampler.h"
 #include "lk/creator_synth.h"
+#if LKC_ENGINE == 0
+#include "lk/creator_arp.h"
+#endif
 #if (LKC_ENGINE == 1) && defined(LKC_SAMPLE_EMBEDDED)
 #include "lk_sample_data.h"
 #endif
@@ -164,6 +167,10 @@ class LkCreatorPlugin : public SingleComponentEffect {
 #if LKC_PLUGIN_KIND
   #if LKC_ENGINE == 0
   lk::creator::PolySynth synth_;
+  lk::creator::CreatorArp arp_;
+  bool arpOn_ = false;
+  float arpVelocity_ = 1.0f;
+  void renderSynthChunk(float* l, float* r, int n) noexcept;
   #else
   lk::creator::SamplePlayer sampler_;
   #endif
@@ -255,6 +262,7 @@ void LkCreatorPlugin::rebuildEngine(double sampleRate) {
   if (!(sr >= 8000.0 && sr <= 192000.0)) sr = 48000.0;
   #if LKC_ENGINE == 0
   enginePrepared_ = synth_.prepare(sr);
+  if (enginePrepared_) arp_.prepare(sr);
   #else
   enginePrepared_ = sampler_.prepare(sr);
   #ifdef LKC_SAMPLE_EMBEDDED
@@ -290,6 +298,25 @@ void LkCreatorPlugin::pushToEngine(int tag) noexcept {
   const float plain = plainFromNorm(spec, norm_[tag]);
   const int idx = spec.paramIndex;
   #if LKC_ENGINE == 0
+  // ARPEGGIATOR parameters use indices offset by lk::gen::kArpParamBase:
+  // base+0 = ARP ON toggle (wrapper), base+1..4 = ArpParam Pattern/RateHz/Octaves/Gate.
+  if (idx >= lk::gen::kArpParamBase && idx < lk::gen::kArpParamBase + 5) {
+    const int aidx = idx - lk::gen::kArpParamBase;
+    if (aidx == 0) {
+      const bool on = plain >= 0.5f;
+      if (on != arpOn_) {
+        if (arpOn_ && !on) {
+          const int sounding = arp_.currentNote();
+          if (sounding >= 0) synth_.noteOff(sounding);
+        }
+        arp_.reset();
+        arpOn_ = on;
+      }
+    } else {
+      arp_.setParam(static_cast<lk::creator::ArpParam>(aidx - 1), plain);
+    }
+    return;
+  }
   if (idx < 0 || idx >= lk::creator::kSynthParamCount) return;
   synth_.setParam(static_cast<lk::creator::SynthParam>(idx), plain);
   #else
@@ -361,14 +388,48 @@ void LkCreatorPlugin::resetEngine() noexcept {
   if (!enginePrepared_) return;
   #if LKC_ENGINE == 0
   synth_.reset();
+  arp_.reset();
   #else
   sampler_.reset();
   #endif
 }
 
+#if LKC_ENGINE == 0
+// Renders one synth chunk, splitting at arpeggiator event frames when ARP ON
+// so arp note-on/note-off land on their exact sample offsets. When ARP OFF
+// this is a plain synth_.render() call (bit-identical to the pre-arp build).
+void LkCreatorPlugin::renderSynthChunk(float* l, float* r, int n) noexcept {
+  if (!arpOn_ || n <= 0) {
+    synth_.render(l, r, n);
+    return;
+  }
+  lk::creator::ArpEvent evs[64];
+  const int nev = arp_.process(n, evs, 64);
+  int pos = 0;
+  int ei = 0;
+  while (pos < n) {
+    while (ei < nev && evs[ei].frame <= pos) {
+      if (evs[ei].on) synth_.noteOn(evs[ei].midi, arpVelocity_);
+      else synth_.noteOff(evs[ei].midi);
+      ++ei;
+    }
+    int next = (ei < nev) ? evs[ei].frame : n;
+    if (next < pos) next = pos;
+    if (next > n) next = n;
+    const int seg = next - pos;
+    if (seg > 0) {
+      synth_.render(l + pos, r + pos, seg);
+      pos = next;
+    } else if (ei >= nev) {
+      break;
+    }
+  }
+}
+#endif
+
 void LkCreatorPlugin::renderEngine(float* l, float* r, int n) noexcept {
   #if LKC_ENGINE == 0
-  synth_.render(l, r, n);
+  renderSynthChunk(l, r, n);
   #else
   sampler_.render(l, r, n);
   #endif
@@ -383,6 +444,45 @@ int LkCreatorPlugin::activeVoices() const noexcept {
 }
 
 void LkCreatorPlugin::handleInstrumentEvent(const Event& e) noexcept {
+#if LKC_ENGINE == 0
+  // ARP ON: held keys feed CreatorArp; arp.process() in renderSynthChunk()
+  // drives synth noteOn/noteOff at event frames. ARP OFF keeps the original
+  // direct-to-synth behaviour bit-identical.
+  if (arpOn_) {
+    if (e.type == Event::kNoteOnEvent) {
+      const int note = e.noteOn.pitch;
+      const float vel = e.noteOn.velocity;
+      if (vel <= 0.0f) {
+        arp_.noteOff(note);
+      } else {
+        if (std::isfinite(vel)) arpVelocity_ = vel > 1.0f ? 1.0f : vel;
+        arp_.noteOn(note);
+      }
+    } else if (e.type == Event::kNoteOffEvent) {
+      arp_.noteOff(e.noteOff.pitch);
+    } else if (e.type == Event::kDataEvent) {
+      const uint8* b = e.data.bytes;
+      if (!b || e.data.size < 2) return;
+      const uint8 status = static_cast<uint8>(b[0] & 0xF0);
+      if (status == 0xB0) {
+        if (b[1] == 120 || b[1] == 123) {
+          arp_.allNotesOff();
+          synth_.allNotesOff();
+        }
+      } else if (e.data.size >= 3 && (status == 0x90 || status == 0x80)) {
+        const int note = b[1] & 0x7F;
+        const float vel = static_cast<float>(b[2] & 0x7F) / 127.0f;
+        if (status == 0x90 && vel > 0.0f) {
+          arpVelocity_ = vel;
+          arp_.noteOn(note);
+        } else {
+          arp_.noteOff(note);
+        }
+      }
+    }
+    return;
+  }
+#endif
   if (e.type == Event::kNoteOnEvent) {
     const int note = e.noteOn.pitch;
     const float vel = e.noteOn.velocity;

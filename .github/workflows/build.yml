@@ -37,6 +37,11 @@ on:
         required: false
         default: ""
         type: string
+      sample_url:
+        description: "Optional public WAV URL for kind=instrument engine=sampler (downloaded with curl -fsSL to work/in/sample.wav, embedded with --root 60). Mutually exclusive with sample_wav_b64."
+        required: false
+        default: ""
+        type: string
 
 run-name: lkc-${{ inputs.build_id }}-${{ inputs.target }}
 
@@ -89,19 +94,27 @@ jobs:
         env:
           SPEC_B64: ${{ inputs.spec_b64 }}
           SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
+          SAMPLE_URL: ${{ inputs.sample_url }}
         run: |
           set -euo pipefail
           mkdir -p work/in work/out
           node -e "const fs=require('fs'); const b=process.env.SPEC_B64.replace(/\s+/g,''); fs.writeFileSync('work/in/project.json', Buffer.from(b,'base64'));"
           node -e "const s=JSON.parse(require('fs').readFileSync('work/in/project.json','utf8')); console.log('spec ok: plugin=' + s.plugin.name + ' schema=' + s.schemaVersion)"
           cat work/in/project.json
-          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then
-            SAMPLE_CLEAN="${SAMPLE_WAV_B64//[[:space:]]/}"
-            if [ "${#SAMPLE_CLEAN}" -gt 20000 ]; then
+          SAMPLE_B64_CLEAN="${SAMPLE_WAV_B64//[[:space:]]/}"
+          if [ -n "$SAMPLE_B64_CLEAN" ] && [ -n "$(printf '%s' "${SAMPLE_URL:-}" | tr -d '[:space:]')" ]; then
+            echo "::error::provide either sample_wav_b64 or sample_url, not both"; exit 1
+          fi
+          if [ -n "$SAMPLE_B64_CLEAN" ]; then
+            if [ "${#SAMPLE_B64_CLEAN}" -gt 20000 ]; then
               echo "::error::sample_wav_b64 exceeds 20000 base64 chars"; exit 1
             fi
             node -e "const fs=require('fs'); fs.writeFileSync('work/in/sample.wav', Buffer.from(process.env.SAMPLE_WAV_B64.replace(/\s+/g,''),'base64'));"
             ls -l work/in/sample.wav
+          elif [ -n "${SAMPLE_URL:-}" ]; then
+            curl -fsSL "$SAMPLE_URL" -o work/in/sample.wav
+            ls -l work/in/sample.wav
+            head -c 4 work/in/sample.wav; echo
           fi
 
       - name: Restore VST3 SDK cache
@@ -118,12 +131,13 @@ jobs:
           KIND: ${{ inputs.kind }}
           ENGINE: ${{ inputs.engine }}
           SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
+          SAMPLE_URL: ${{ inputs.sample_url }}
         run: |
           set -euo pipefail
           EXTRA=()
           if [ -n "${KIND:-}" ]; then EXTRA+=(--kind "$KIND"); fi
           if [ -n "${ENGINE:-}" ]; then EXTRA+=(--engine "$ENGINE"); fi
-          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
+          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ] || [ -n "${SAMPLE_URL:-}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
           node tools/export-plugin.mjs work/in/project.json work/out \
             --target win --build-dir work/build --sdk .sdk/vst3sdk \
             "${EXTRA[@]}" | tee work/export.stdout.json
@@ -213,19 +227,27 @@ jobs:
         env:
           SPEC_B64: ${{ inputs.spec_b64 }}
           SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
+          SAMPLE_URL: ${{ inputs.sample_url }}
         run: |
           set -euo pipefail
           mkdir -p work/in work/out
           node -e "const fs=require('fs'); const b=process.env.SPEC_B64.replace(/\s+/g,''); fs.writeFileSync('work/in/project.json', Buffer.from(b,'base64'));"
           node -e "const s=JSON.parse(require('fs').readFileSync('work/in/project.json','utf8')); console.log('spec ok: plugin=' + s.plugin.name + ' schema=' + s.schemaVersion)"
           cat work/in/project.json
-          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then
-            SAMPLE_CLEAN="${SAMPLE_WAV_B64//[[:space:]]/}"
-            if [ "${#SAMPLE_CLEAN}" -gt 20000 ]; then
+          SAMPLE_B64_CLEAN="${SAMPLE_WAV_B64//[[:space:]]/}"
+          if [ -n "$SAMPLE_B64_CLEAN" ] && [ -n "$(printf '%s' "${SAMPLE_URL:-}" | tr -d '[:space:]')" ]; then
+            echo "::error::provide either sample_wav_b64 or sample_url, not both"; exit 1
+          fi
+          if [ -n "$SAMPLE_B64_CLEAN" ]; then
+            if [ "${#SAMPLE_B64_CLEAN}" -gt 20000 ]; then
               echo "::error::sample_wav_b64 exceeds 20000 base64 chars"; exit 1
             fi
             node -e "const fs=require('fs'); fs.writeFileSync('work/in/sample.wav', Buffer.from(process.env.SAMPLE_WAV_B64.replace(/\s+/g,''),'base64'));"
             ls -l work/in/sample.wav
+          elif [ -n "${SAMPLE_URL:-}" ]; then
+            curl -fsSL "$SAMPLE_URL" -o work/in/sample.wav
+            ls -l work/in/sample.wav
+            head -c 4 work/in/sample.wav; echo
           fi
 
       - name: Restore VST3 SDK cache
@@ -244,6 +266,7 @@ jobs:
           KIND: ${{ inputs.kind }}
           ENGINE: ${{ inputs.engine }}
           SAMPLE_WAV_B64: ${{ inputs.sample_wav_b64 }}
+          SAMPLE_URL: ${{ inputs.sample_url }}
         run: |
           set -euo pipefail
           # The SDK's AUv2 post-build step copies the .component into ~/Library/Audio/Plug-Ins/Components.
@@ -251,7 +274,7 @@ jobs:
           EXTRA=()
           if [ -n "${KIND:-}" ]; then EXTRA+=(--kind "$KIND"); fi
           if [ -n "${ENGINE:-}" ]; then EXTRA+=(--engine "$ENGINE"); fi
-          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
+          if [ -n "${SAMPLE_WAV_B64//[[:space:]]/}" ] || [ -n "${SAMPLE_URL:-}" ]; then EXTRA+=(--sample work/in/sample.wav --root 60); fi
           node tools/export-plugin.mjs work/in/project.json work/out \
             --target mac --build-dir work/build --sdk .sdk/vst3sdk \
             "${EXTRA[@]}" | tee work/export.stdout.json
