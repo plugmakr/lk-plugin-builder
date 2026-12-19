@@ -1040,7 +1040,7 @@ function main() {
   // Copy wrapper + core DSP sources into the generated build directory so the
   // export is reproducible from <buildDir> alone.
   fs.copyFileSync(WRAPPER_SRC, path.join(buildDir, 'wrapper.cpp'));
-  for (const f of ['creator_chain.h', 'creator_delay.h', 'creator_synth.h', 'creator_sampler.h', 'creator_envelope.h', 'creator_arp.h']) {
+  for (const f of ['creator_chain.h', 'creator_delay.h', 'creator_synth.h', 'creator_sampler.h', 'creator_envelope.h', 'creator_arp.h', 'creator_seq.h']) {
     fs.copyFileSync(path.join(DSP_ROOT, 'include', 'lk', f), path.join(buildDir, 'dsp', 'include', 'lk', f));
   }
   for (const f of ['creator_chain.cpp', 'creator_seq.cpp', 'creator_delay.cpp', 'creator_synth.cpp', 'creator_sampler.cpp', 'creator_arp.cpp']) {
